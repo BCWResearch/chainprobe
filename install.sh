@@ -1,12 +1,12 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
 
-echo "🌐 Multi-Chain Exporter Setup Script (Virtualenv)"
+echo "🌐 Multi-Chain Exporter Setup Script (Virtualenv + Net Observer)"
 
-echo "📦 Installing python3-venv..."
+echo "📦 Installing required packages..."
 sudo apt-get update -y
-sudo apt-get install -y python3-venv
+sudo apt-get install -y python3-venv mtr-tiny curl
 
 # Resolve app directory to an absolute path
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +14,15 @@ VENV_DIR="$APP_DIR/venv"
 SERVICE_NAME="chainprobe.service"
 
 cd "$APP_DIR"
+
+detect_instance_name() {
+  local hn
+  hn="$(hostname -s 2>/dev/null || hostname)"
+  hn="${hn%%.*}"
+  printf '%s' "$hn"
+}
+
+INSTANCE_NAME="$(detect_instance_name)"
 
 # ---------------------------
 # Create / reuse virtualenv
@@ -36,41 +45,78 @@ deactivate
 # Gather config input
 # ---------------------------
 echo "🛠️  Exporter Configuration"
-read -p "Enter protocol (cosmos / evm / other): " protocol
-read -p "Is this a validator node? (yes/no): " is_validator
-read -p "Enter Prometheus metrics port (default 3000): " metrics_port
+read -r -p "Enter protocol (cosmos / evm / other): " protocol
+while [[ -z "$protocol" ]]; do
+  read -r -p "Enter protocol (cosmos / evm / other): " protocol
+done
+
+read -r -p "Enter network (mainnet / testnet / devnet / custom): " network
+while [[ -z "$network" ]]; do
+  read -r -p "Enter network (mainnet / testnet / devnet / custom): " network
+done
+
+read -r -p "Is this a validator node? (yes/no): " is_validator
+while [[ "$is_validator" != "yes" && "$is_validator" != "no" ]]; do
+  read -r -p "Is this a validator node? (yes/no): " is_validator
+done
+
+read -r -p "Enter Prometheus metrics port (default 3000): " metrics_port
 metrics_port=${metrics_port:-3000}
-read -p "Enter comma-separated systemd binary names (or leave blank): " binary_input
-read -p "Enter comma-separated Docker container names (or leave blank): " docker_input
+
+read -r -p "Run mode (docker/systemd): " run_mode
+while [[ "$run_mode" != "docker" && "$run_mode" != "systemd" ]]; do
+  read -r -p "Run mode (docker/systemd): " run_mode
+done
+
+read -r -p "Enter node provider (default NirvanaLab): " node_provider
+node_provider=${node_provider:-NirvanaLab}
+
+read -r -p "Enter node region: " node_region
+while [[ -z "$node_region" ]]; do
+  read -r -p "Enter node region: " node_region
+done
+
+echo "🖥️  Instance detected from hostname: $INSTANCE_NAME"
+
+binary_input=""
+docker_input=""
+
+if [[ "$run_mode" == "systemd" ]]; then
+  read -r -p "Enter comma-separated systemd binary names (or leave blank): " binary_input
+else
+  read -r -p "Enter comma-separated Docker container names (or leave blank): " docker_input
+fi
 
 # ---------------------------
 # Generate config.toml (in repo directory)
 # ---------------------------
 echo "📝 Writing config.toml..."
-cat > "$APP_DIR/config.toml" <<EOF
+cat > "$APP_DIR/config.toml" <<EOF_CFG
 protocol = "$protocol"
+network = "$network"
 metrics_port = $metrics_port
-EOF
+runtime = "$run_mode"
+EOF_CFG
 
 # ---------------------------
 # Cosmos-specific config
 # ---------------------------
 if [[ "$protocol" == "cosmos" ]]; then
   echo "🔗 Cosmos configuration"
-  cat >> "$APP_DIR/config.toml" <<EOF
+  cat >> "$APP_DIR/config.toml" <<EOF_CFG
 
 host = "http://localhost"
 rest_port = 1317
-EOF
+EOF_CFG
 
   if [[ "$is_validator" == "yes" ]]; then
-    read -p "Enter valcons_address: " valcons_address
-    read -p "Enter valoper_address: " valoper_address
-    read -p "Enter account_address: " account_address
-    read -p "Enter scaling factor (default 1e18): " scaling_factor
+    read -r -p "Enter valcons_address: " valcons_address
+    read -r -p "Enter valoper_address: " valoper_address
+    read -r -p "Enter account_address: " account_address
+    read -r -p "Enter scaling factor (default 1e18): " scaling_factor
     scaling_factor=${scaling_factor:-1e18}
 
-cat >> "$APP_DIR/config.toml" <<EOF
+cat >> "$APP_DIR/config.toml" <<EOF_CFG
 
 valcons_address = "$valcons_address"
 valoper_address = "$valoper_address"
@@ -105,22 +151,22 @@ scaling_factor = $scaling_factor
 path = "/cosmos/distribution/v1beta1/delegators/\${account_address}/rewards/\${valoper_address}"
 description = "Validator total rewards"
 scaling_factor = $scaling_factor
-EOF
+EOF_CFG
 
   else
-cat >> "$APP_DIR/config.toml" <<EOF
+cat >> "$APP_DIR/config.toml" <<EOF_CFG
 
 [metrics.latest_block]
 path = "/cosmos/base/tendermint/v1beta1/blocks/latest"
 description = "Latest block height"
-EOF
+EOF_CFG
   fi
 
 # ---------------------------
 # EVM-specific config
 # ---------------------------
 elif [[ "$protocol" == "evm" ]]; then
-cat >> "$APP_DIR/config.toml" <<EOF
+cat >> "$APP_DIR/config.toml" <<EOF_CFG
 
 [default]
 rpcaddress = "http://localhost:8545"
@@ -142,18 +188,18 @@ description = "Network chain ID or name"
 
 [metrics.net_listening]
 description = "Whether client is accepting connections"
-EOF
+EOF_CFG
 fi
 
 # ---------------------------
 # Add binaries (systemd services)
 # ---------------------------
-if [[ -n "$binary_input" ]]; then
+if [[ "$run_mode" == "systemd" && -n "$binary_input" ]]; then
   echo -e "\n[binaries]" >> "$APP_DIR/config.toml"
   IFS=',' read -ra BIN_ARRAY <<< "$binary_input"
   for alias in "${BIN_ARRAY[@]}"; do
     alias_trimmed=$(echo "$alias" | xargs)
-    unit_path=$(systemctl show "${alias_trimmed}.service" -p FragmentPath --value 2>/dev/null)
+    unit_path=$(systemctl show "${alias_trimmed}.service" -p FragmentPath --value 2>/dev/null || true)
     safe_alias="\"$alias_trimmed\""
 
     if [[ -n "$unit_path" && -f "$unit_path" ]]; then
@@ -168,7 +214,7 @@ fi
 # ---------------------------
 # Add Docker containers
 # ---------------------------
-if [[ -n "$docker_input" ]]; then
+if [[ "$run_mode" == "docker" && -n "$docker_input" ]]; then
   echo -e "\n[docker_containers]" >> "$APP_DIR/config.toml"
   IFS=',' read -ra DOCKER_ARRAY <<< "$docker_input"
   for alias in "${DOCKER_ARRAY[@]}"; do
@@ -178,6 +224,76 @@ if [[ -n "$docker_input" ]]; then
   done
 fi
 
+# ---------------------------
+# Add Net Observer config
+# ---------------------------
+cat >> "$APP_DIR/config.toml" <<EOF_CFG
+
+[net_observer]
+enabled = true
+provider = "$node_provider"
+region = "$node_region"
+instance = "$INSTANCE_NAME"
+interval_seconds = 30
+mtr_count = 5
+mtr_max_hops = 30
+mtr_timeout_seconds = 15
+
+[[net_observer.targets]]
+address = "8.8.8.8"
+class_name = "public"
+location = "California"
+provider = "google"
+
+[[net_observer.targets]]
+address = "1.1.1.1"
+class_name = "public"
+location = "Queensland"
+provider = "cloudflare"
+
+[[net_observer.targets]]
+address = "34.86.142.37"
+class_name = "cross_region"
+location = "Washington"
+provider = "google"
+
+[[net_observer.targets]]
+address = "185.209.179.155"
+class_name = "critical"
+location = "NYC"
+provider = "latitude"
+
+[[net_observer.targets]]
+address = "103.219.171.153"
+class_name = "critical"
+location = "Frankfurt"
+provider = "latitude"
+
+[[net_observer.targets]]
+address = "64.34.85.31"
+class_name = "critical"
+location = "Frankfurt2"
+provider = "latitude"
+
+[[net_observer.targets]]
+address = "57.129.83.10"
+class_name = "critical"
+location = "Limburg"
+provider = "ovh"
+
+[[net_observer.targets]]
+address = "67.213.127.51"
+class_name = "critical"
+location = "Amsterdam"
+provider = "latitude"
+
+[[net_observer.targets]]
+address = "185.26.9.113"
+class_name = "critical"
+location = "ASH"
+provider = "latitude"
+EOF_CFG
+
 echo "✅ config.toml created at $APP_DIR/config.toml."
 
 # ---------------------------
@@ -185,7 +301,7 @@ echo "✅ config.toml created at $APP_DIR/config.toml."
 # ---------------------------
 echo "🔧 Creating systemd service: chainprobe"
 
-sudo bash -c "cat > /etc/systemd/system/chainprobe.service" <<EOF
+sudo bash -c "cat > /etc/systemd/system/chainprobe.service" <<EOF_SVC
 [Unit]
 Description=chainprobe Multi-Protocol Exporter
 After=network.target
@@ -200,7 +316,7 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-EOF
+EOF_SVC
 
 # ---------------------------
 # Enable + start service
